@@ -104,10 +104,10 @@ struct SseEvent {
 // whether the error is retryable (transport/rate-limit) or permanent
 // (auth/quota/invalid-request).
 struct StreamError {
-    std::string message;           // human-readable or formatted error string
-    std::string raw_body;          // raw HTTP response body (for JSON classification)
-    long        http_code{0};      // 0 = transport error (no HTTP status)
-    int         retry_after_seconds{-1}; // from Retry-After header, -1 if absent
+    std::string message;  // human-readable or formatted error string
+    std::string raw_body; // raw HTTP response body (for JSON classification)
+    long http_code{0};    // 0 = transport error (no HTTP status)
+    int retry_after_seconds{-1}; // from Retry-After header, -1 if absent
 };
 
 struct ChatStreamCallbacks {
@@ -263,7 +263,10 @@ class Session {
     // Handler returns StreamControl for this write chunk.
     using StreamHandler = std::function<StreamControl(std::string_view)>;
 
-    Response streamRequest(std::string_view contentType, StreamHandler handler);
+    using StopPredicate = std::function<bool()>;
+
+    Response streamRequest(std::string_view contentType, StreamHandler handler,
+                           StopPredicate should_stop = {});
     std::string easyEscape(const std::string &text);
 
   private:
@@ -516,7 +519,8 @@ inline Response Session::makeRequest(const std::string &contentType) {
 }
 
 inline Response Session::streamRequest(std::string_view contentType,
-                                       StreamHandler handler) {
+                                       StreamHandler handler,
+                                       StopPredicate should_stop) {
     std::lock_guard<std::mutex> lock(mutex_request_);
     stop_requested_ = false;
     if (curl_) {
@@ -558,6 +562,7 @@ inline Response Session::streamRequest(std::string_view contentType,
     }
     curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, headers.get());
     curl_easy_setopt(curl_, CURLOPT_URL, url_.c_str());
+    curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
 
     active_stream_handler_ =
         std::make_shared<StreamHandler>(std::move(handler));
@@ -568,7 +573,27 @@ inline Response Session::streamRequest(std::string_view contentType,
     struct StreamCtx {
         Session *self;
         std::string *body;
-    } ctx{this, &response_body};
+        StopPredicate *should_stop;
+    } ctx{this, &response_body, &should_stop};
+
+    auto progress_fn = +[](void *userdata, curl_off_t, curl_off_t, curl_off_t,
+                           curl_off_t) -> int {
+        auto *ctx = static_cast<StreamCtx *>(userdata);
+        if (!ctx || !ctx->self) {
+            return 0;
+        }
+        if (ctx->self->stop_requested_) {
+            return 1;
+        }
+        if (ctx->should_stop && *ctx->should_stop && (*ctx->should_stop)()) {
+            ctx->self->stop_requested_ = true;
+            return 1;
+        }
+        return 0;
+    };
+    curl_easy_setopt(curl_, CURLOPT_XFERINFOFUNCTION, progress_fn);
+    curl_easy_setopt(curl_, CURLOPT_XFERINFODATA, &ctx);
+    curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
 
     auto write_fn =
         +[](char *ptr, size_t size, size_t nmemb, void *userdata) -> size_t {
@@ -1214,7 +1239,6 @@ inline void OpenAI::stream(const std::string &suffix, const Json &json,
         if (current == StreamControl::Stop) {
             return StreamControl::Stop;
         }
-
         try {
             if (!parser.feed(raw, [&] {
                     return control.load() == StreamControl::Stop;
@@ -1242,7 +1266,10 @@ inline void OpenAI::stream(const std::string &suffix, const Json &json,
     };
 
     try {
-        const auto resp = session_.streamRequest("application/json", handler);
+        const auto resp =
+            session_.streamRequest("application/json", handler, [&] {
+                return control.load() == StreamControl::Stop;
+            });
         const bool stopped_by_user = !resp.is_error && !error_signalled &&
                                      control.load() == StreamControl::Stop;
 

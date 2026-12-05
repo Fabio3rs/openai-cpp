@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,17 +43,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
-#ifndef CURL_STATICLIB
-#include <curl/curl.h>
-#else
-#include "curl/curl.h"
-#endif
+#include <CurlHttpRequest.hpp>
 
-#include <nlohmann/json.hpp> // nlohmann/json
+#if defined(CPPREQUEST_ENABLE_NLOHMANN_JSON) || __has_include(<nlohmann/json.hpp>)
+#include <nlohmann/json.hpp>
+#else
+#include "nlohmann/json.hpp"
+#endif
 
 namespace openai {
 
@@ -63,42 +63,34 @@ using Json = nlohmann::json;
 
 struct Response {
     std::string text;
-    bool is_error;
+    bool is_error{false};
     std::string error_message;
     long http_code{0}; // raw HTTP status code (0 if unknown/curl error)
-    int retry_after_seconds{
-        -1}; // parsed from Retry-After header (-1 = not set)
+    int retry_after_seconds{-1};
+    std::map<std::string, std::string> headers;
+    CURLcode transport_code{CURLE_OK};
+    TransportErrorCategory transport_category{TransportErrorCategory::None};
+    bool partial{false};
+    bool cancelled{false};
+    std::vector<std::pair<std::string, std::string>> raw_headers;
 };
 
-// Parse the value of the Retry-After header from a raw HTTP header blob.
-// Returns -1 if the header is absent or not a valid integer.
-inline int parse_retry_after(const std::string &headers) {
-    // Look for "retry-after:" (case-insensitive) in the headers blob.
-    std::string lower = headers;
-    std::transform(
-        lower.begin(), lower.end(), lower.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const auto pos = lower.find("retry-after:");
-    if (pos == std::string::npos) {
-        return -1;
-    }
-    const auto value_start = headers.find_first_not_of(" \t", pos + 12);
-    if (value_start == std::string::npos) {
-        return -1;
-    }
-    try {
-        return std::stoi(headers.substr(value_start));
-    } catch (...) {
-        return -1;
-    }
-}
+class HttpError : public std::runtime_error {
+  public:
+    explicit HttpError(Response response)
+        : std::runtime_error(response.error_message),
+          status(response.http_code), retry_after_seconds(response.retry_after_seconds),
+          headers(std::move(response.headers)), body(std::move(response.text)),
+          raw_headers(std::move(response.raw_headers)) {}
+
+    long status;
+    int retry_after_seconds;
+    std::map<std::string, std::string> headers;
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> raw_headers;
+};
 
 enum class StreamControl { Continue, Pause, Stop };
-
-struct SseEvent {
-    std::string event;
-    std::string data;
-};
 
 // Carries all error context from a failed stream so callers can classify
 // whether the error is retryable (transport/rate-limit) or permanent
@@ -108,614 +100,296 @@ struct StreamError {
     std::string raw_body; // raw HTTP response body (for JSON classification)
     long http_code{0};    // 0 = transport error (no HTTP status)
     int retry_after_seconds{-1}; // from Retry-After header, -1 if absent
+    std::map<std::string, std::string> headers{};
+    CURLcode transport_code{CURLE_OK};
+    TransportErrorCategory transport_category{TransportErrorCategory::None};
+    bool partial{false};
+    bool cancelled{false};
+    std::vector<std::pair<std::string, std::string>> raw_headers{};
 };
 
 struct ChatStreamCallbacks {
     std::function<StreamControl(const Json &)> on_data;
     std::function<void()> on_done;
     std::function<void(const StreamError &)> on_error;
-    // Optional external control hook polled before processing each chunk
+    // Optional synchronous control hook called during transfer progress.
     std::function<StreamControl()> control;
+    std::stop_token stop_token{};
 };
 
-// Tiny SSE parser: accumulates bytes, splits on blank line, tolerates \r\n.
-class SseParser {
-  public:
-    using EventCallback = std::function<void(const SseEvent &)>;
-
-    explicit SseParser(EventCallback cb) : callback_{std::move(cb)} {}
-
-    // Feed raw bytes from HTTP body; returns false if callback signals stop.
-    bool feed(std::string_view chunk,
-              const std::function<bool()> &should_stop = {}) {
-        buffer_.append(chunk.data(), chunk.size());
-        while (true) {
-            const auto pos = find_separator();
-            if (pos == std::string::npos)
-                break;
-            const std::string event_block = buffer_.substr(0, pos);
-            if (!consume_event(event_block))
-                return false;
-            if (should_stop && should_stop())
-                return false;
-            buffer_.erase(0, pos + separator_len_);
-        }
-        return true;
-    }
-
-  private:
-    size_t find_separator() {
-        // Check for \r\n\r\n first, then \n\n.
-        const auto crlf = buffer_.find("\r\n\r\n");
-        if (crlf != std::string::npos) {
-            separator_len_ = 4;
-            return crlf;
-        }
-        const auto lf = buffer_.find("\n\n");
-        if (lf != std::string::npos) {
-            separator_len_ = 2;
-            return lf;
-        }
-        return std::string::npos;
-    }
-
-    bool consume_event(const std::string &block) {
-        std::string current_event;
-        std::string current_data;
-
-        std::istringstream iss(block);
-        std::string line;
-        while (std::getline(iss, line)) {
-            // trim trailing carriage return
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            if (line.rfind("event:", 0) == 0) {
-                auto value = line.substr(6);
-                if (!value.empty() && value.front() == ' ')
-                    value.erase(0, 1);
-                current_event = std::move(value);
-            } else if (line.rfind("data:", 0) == 0) {
-                auto value = line.substr(5);
-                if (!value.empty() && value.front() == ' ')
-                    value.erase(0, 1);
-                if (!current_data.empty())
-                    current_data.push_back('\n');
-                current_data += value;
-            }
-        }
-
-        if (current_event.empty() && current_data.empty()) {
-            return true; // ignore keep-alives / comments
-        }
-
-        callback_(SseEvent{std::move(current_event), std::move(current_data)});
-        return true;
-    }
-
-    std::string buffer_;
-    size_t separator_len_{2};
-    EventCallback callback_;
-};
-
-// Simple curl Session inspired by CPR
+// Adapts SDK request settings to cpprequests.
 class Session {
   public:
-    Session(bool throw_exception) : throw_exception_{throw_exception} {
-        initCurl();
-    }
-
-    Session(bool throw_exception, std::string proxy_url)
-        : throw_exception_{throw_exception} {
-        initCurl();
-        setProxyUrl(proxy_url);
-    }
-
-    ~Session() {
-        curl_easy_cleanup(curl_);
-        curl_global_cleanup();
-        if (mime_form_ != nullptr) {
-            curl_mime_free(mime_form_);
-        }
-    }
-
-    void initCurl() {
-        curl_global_init(CURL_GLOBAL_ALL);
-        curl_ = curl_easy_init();
-        if (curl_ == nullptr) {
-            throw std::runtime_error(
-                "curl cannot initialize"); // here we throw it shouldn't happen
-        }
-        curl_easy_setopt(curl_, CURLOPT_NOSIGNAL, 1);
-        applyTimeouts();
-        applyTlsOptions();
-    }
-
-    void ignoreSSL() { curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 0L); }
-
-    void setUrl(const std::string &url) { url_ = url; }
-
     void setToken(const std::string &token, const std::string &organization) {
-        token_ = token;
-        organization_ = organization;
+        std::lock_guard lock(settings_mutex_);
+        settings_.token = token;
+        settings_.organization = organization;
     }
     void setProxyUrl(const std::string &url) {
-        proxy_url_ = url;
-        curl_easy_setopt(curl_, CURLOPT_PROXY, proxy_url_.c_str());
+        std::lock_guard lock(settings_mutex_);
+        settings_.proxy_url = url;
     }
 
-    void setBeta(const std::string &beta) { beta_ = beta; }
+    void setBeta(const std::string &beta) {
+        std::lock_guard lock(settings_mutex_);
+        settings_.beta = beta;
+    }
+    std::string token() const {
+        std::lock_guard lock(settings_mutex_);
+        return settings_.token;
+    }
     void setTlsOptions(bool verify_peer, bool verify_host,
                        const std::string &ca_info, const std::string &ca_path);
     void setTimeouts(std::chrono::milliseconds connect_timeout,
                      std::chrono::milliseconds total_timeout);
 
-    void setBody(const std::string &data);
     void setMultiformPart(
         const std::pair<std::string, std::string> &filefield_and_filepath,
         const std::map<std::string, std::string> &fields);
 
-    Response getPrepare();
-    Response postPrepare(const std::string &contentType = "");
-    Response deletePrepare();
-    Response makeRequest(const std::string &contentType = "");
-
-    // Streaming (SSE) -------------------------------------------------------
-    // Handler returns StreamControl for this write chunk.
-    using StreamHandler = std::function<StreamControl(std::string_view)>;
-
-    using StopPredicate = std::function<bool()>;
-
-    Response streamRequest(std::string_view contentType, StreamHandler handler,
-                           StopPredicate should_stop = {});
-    std::string easyEscape(const std::string &text);
-
-  private:
-    void applyTlsOptions();
-    void applyTimeouts();
-
-    static size_t writeFunction(void *ptr, size_t size, size_t nmemb,
-                                std::string *data) {
-        data->append((char *)ptr, size * nmemb);
-        return size * nmemb;
+    Response get(const std::string &url) { return request(HttpMethod::GET, url); }
+    Response post(const std::string &url, const std::string &body,
+                  const std::string &contentType);
+    template <class... Parts>
+    Response postMultipart(const std::string &url,
+                           const CurlRequestArgs::Multipart<Parts...> &body) {
+        return request(HttpMethod::POST, url, body);
     }
+    Response del(const std::string &url) {
+        return request(HttpMethod::DELETE_, url);
+    }
+    Response streamRequest(const std::string &url, std::string body,
+                           CurlRequestArgs::OnSse on_sse,
+                           const ChatStreamCallbacks &callbacks);
 
   private:
-    CURL *curl_;
-    CURLcode res_;
-    curl_mime *mime_form_ = nullptr;
-    std::string url_;
-    std::string proxy_url_;
-    std::string token_;
-    std::string organization_;
-    std::string beta_;
-    bool verify_peer_ = true;
-    bool verify_host_ = true;
-    std::string ca_info_;
-    std::string ca_path_;
-    std::chrono::milliseconds connect_timeout_{std::chrono::milliseconds{5000}};
-    std::chrono::milliseconds total_timeout_{std::chrono::milliseconds{30000}};
+    template <class... Args>
+    Response request(std::string_view method, const std::string &url, Args &&...args);
 
-    bool throw_exception_;
+    struct Settings {
+        std::optional<std::string> proxy_url;
+        std::string token;
+        std::string organization;
+        std::string beta;
+        bool verify_peer{true};
+        bool verify_host{true};
+        std::string ca_info;
+        std::string ca_path;
+        std::chrono::milliseconds connect_timeout{5000};
+        std::chrono::milliseconds total_timeout{30000};
+    };
+
+    mutable std::mutex settings_mutex_;
+    Settings settings_;
+    std::optional<CurlRequestArgs::Multipart<CurlRequestArgs::File,
+                                             CurlRequestArgs::Fields>> multipart_;
     std::mutex mutex_request_;
-    std::shared_ptr<StreamHandler> active_stream_handler_;
-    bool stop_requested_{false};
+    CurlHttpRequest client_;
 };
-
-inline void Session::applyTimeouts() {
-    if (curl_) {
-        const auto connect_ms =
-            std::max<long>(0L, static_cast<long>(connect_timeout_.count()));
-        const auto total_ms =
-            std::max<long>(0L, static_cast<long>(total_timeout_.count()));
-        curl_easy_setopt(curl_, CURLOPT_CONNECTTIMEOUT_MS, connect_ms);
-        curl_easy_setopt(curl_, CURLOPT_TIMEOUT_MS, total_ms);
-    }
-}
 
 inline void Session::setTimeouts(std::chrono::milliseconds connect_timeout,
                                  std::chrono::milliseconds total_timeout) {
-    connect_timeout_ = std::max(connect_timeout, std::chrono::milliseconds{0});
-    total_timeout_ = std::max(total_timeout, std::chrono::milliseconds{0});
-    applyTimeouts();
-}
-
-inline void Session::applyTlsOptions() {
-    if (curl_) {
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, verify_peer_ ? 1L : 0L);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, verify_host_ ? 2L : 0L);
-        if (!ca_info_.empty()) {
-            curl_easy_setopt(curl_, CURLOPT_CAINFO, ca_info_.c_str());
-        }
-        if (!ca_path_.empty()) {
-            curl_easy_setopt(curl_, CURLOPT_CAPATH, ca_path_.c_str());
-        }
-    }
+    std::lock_guard lock(settings_mutex_);
+    settings_.connect_timeout = std::max(connect_timeout, std::chrono::milliseconds{0});
+    settings_.total_timeout = std::max(total_timeout, std::chrono::milliseconds{0});
 }
 
 inline void Session::setTlsOptions(bool verify_peer, bool verify_host,
                                    const std::string &ca_info,
                                    const std::string &ca_path) {
-    verify_peer_ = verify_peer;
-    verify_host_ = verify_host;
-    ca_info_ = ca_info;
-    ca_path_ = ca_path;
-    applyTlsOptions();
+    std::lock_guard lock(settings_mutex_);
+    settings_.verify_peer = verify_peer;
+    settings_.verify_host = verify_host;
+    settings_.ca_info = ca_info;
+    settings_.ca_path = ca_path;
 }
 
-inline void Session::setBody(const std::string &data) {
-    if (curl_) {
-        curl_easy_setopt(curl_, CURLOPT_POSTFIELDSIZE, data.length());
-        curl_easy_setopt(curl_, CURLOPT_POSTFIELDS, data.data());
+inline auto fileMultipart(
+    const std::pair<std::string, std::string> &file,
+    const std::map<std::string, std::string> &fields) {
+    using namespace CurlRequestArgs;
+    std::vector<Field> parts;
+    parts.reserve(fields.size());
+    for (const auto &[name, value] : fields) {
+        parts.push_back(Field{name, value});
     }
+    return Multipart{File{file.first, file.second}, Fields{std::move(parts)}};
 }
 
 inline void Session::setMultiformPart(
-    const std::pair<std::string, std::string> &fieldfield_and_filepath,
+    const std::pair<std::string, std::string> &file,
     const std::map<std::string, std::string> &fields) {
-    // https://curl.se/libcurl/c/curl_mime_init.html
-    if (curl_) {
-        if (mime_form_ != nullptr) {
-            curl_mime_free(mime_form_);
-            mime_form_ = nullptr;
-        }
-        curl_mimepart *field = nullptr;
-
-        mime_form_ = curl_mime_init(curl_);
-
-        field = curl_mime_addpart(mime_form_);
-        curl_mime_name(field, fieldfield_and_filepath.first.c_str());
-        curl_mime_filedata(field, fieldfield_and_filepath.second.c_str());
-
-        for (const auto &field_pair : fields) {
-            field = curl_mime_addpart(mime_form_);
-            curl_mime_name(field, field_pair.first.c_str());
-            curl_mime_data(field, field_pair.second.c_str(),
-                           CURL_ZERO_TERMINATED);
-        }
-
-        curl_easy_setopt(curl_, CURLOPT_MIMEPOST, mime_form_);
-    }
+    auto body = fileMultipart(file, fields);
+    std::lock_guard lock(settings_mutex_);
+    multipart_ = std::move(body);
 }
 
-inline Response Session::getPrepare() {
-    if (curl_) {
-        curl_easy_setopt(curl_, CURLOPT_HTTPGET, 1L);
-        curl_easy_setopt(curl_, CURLOPT_POST, 0L);
-        curl_easy_setopt(curl_, CURLOPT_NOBODY, 0L);
-        curl_easy_setopt(curl_, CURLOPT_CUSTOMREQUEST, nullptr);
+inline std::string providerErrorMessage(const Json &error) {
+    if (error.contains("message") && error.at("message").is_string()) {
+        return error.at("message").get<std::string>();
     }
-    return makeRequest();
+    return error.dump();
 }
 
-inline Response Session::postPrepare(const std::string &contentType) {
-    if (curl_) {
-        curl_easy_setopt(curl_, CURLOPT_HTTPGET, 0L);
-        curl_easy_setopt(curl_, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl_, CURLOPT_NOBODY, 0L);
-        curl_easy_setopt(curl_, CURLOPT_CUSTOMREQUEST, nullptr);
+inline std::string httpErrorMessage(const HttpResponse &response) {
+    std::string message = "HTTP " + std::to_string(response.status);
+    if (response.text.empty()) {
+        return message;
     }
-    return makeRequest(contentType);
+    const auto json = Json::parse(response.text, nullptr, false);
+    if (json.contains("error")) {
+        return message + ": " + providerErrorMessage(json.at("error"));
+    }
+    constexpr std::size_t maxSnippet = 512;
+    return message + ": " + response.text.substr(0, maxSnippet) +
+           (response.text.size() > maxSnippet ? "..." : "");
 }
 
-inline Response Session::deletePrepare() {
-    if (curl_) {
-        curl_easy_setopt(curl_, CURLOPT_HTTPGET, 0L);
-        curl_easy_setopt(curl_, CURLOPT_NOBODY, 0L);
-        curl_easy_setopt(curl_, CURLOPT_POST, 0L);
-        curl_easy_setopt(curl_, CURLOPT_CUSTOMREQUEST, "DELETE");
-    }
-    return makeRequest();
+inline int retryAfterSeconds(const HttpResponse &response) {
+    const auto retry = response.retryAfter();
+    return retry ? static_cast<int>(std::min<std::chrono::seconds::rep>(
+                       retry->count(), std::numeric_limits<int>::max()))
+                 : -1;
 }
 
-inline Response Session::makeRequest(const std::string &contentType) {
+template <class... Args>
+inline Response Session::request(std::string_view method, const std::string &url,
+                                 Args &&...args) {
+    using namespace CurlRequestArgs;
     std::lock_guard<std::mutex> lock(mutex_request_);
-    active_stream_handler_.reset();
-
-    struct SListFreeAll {
-        void operator()(curl_slist *list) const noexcept {
-            if (list) {
-                curl_slist_free_all(list);
-            }
-        }
-    };
-    using slistptr_t = std::unique_ptr<curl_slist, SListFreeAll>;
-
-    slistptr_t headers{nullptr};
-    if (!contentType.empty()) {
-        headers.reset(curl_slist_append(
-            headers.release(),
-            std::string{"Content-Type: " + contentType}.c_str()));
-        if (contentType == "multipart/form-data") {
-            headers.reset(curl_slist_append(headers.release(), "Expect:"));
-        }
+    const auto settings = [this] {
+        std::lock_guard settings_lock(settings_mutex_);
+        return settings_;
+    }();
+    Headers headers;
+    if (!settings.organization.empty()) {
+        headers.headers.emplace("OpenAI-Organization", settings.organization);
     }
-    headers.reset(curl_slist_append(
-        headers.release(),
-        std::string{"Authorization: Bearer " + token_}.c_str()));
-    if (!organization_.empty()) {
-        headers.reset(curl_slist_append(
-            headers.release(),
-            std::string{"OpenAI-Organization: " + organization_}.c_str()));
+    if (!settings.beta.empty()) {
+        headers.headers.emplace("OpenAI-Beta", settings.beta);
     }
-    if (!beta_.empty()) {
-        headers.reset(curl_slist_append(
-            headers.release(), std::string{"OpenAI-Beta: " + beta_}.c_str()));
-    }
-    curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, headers.get());
-    curl_easy_setopt(curl_, CURLOPT_URL, url_.c_str());
-
-    std::string response_string;
-    std::string header_string;
-    auto headerfunc =
-        +[](char *ptr, size_t size, size_t nmemb, void *userdata) -> size_t {
-        try {
-            auto *s = static_cast<std::string *>(userdata);
-            s->append(ptr, size * nmemb);
-        } catch (...) {
-            // Handle any exceptions that may occur
-            // NOLINT
+    // cpprequests combines peer and host verification. Preserve the independent
+    // flags and CA directory through the native option hook.
+    const auto tls = WithCurl{[&settings](CURL *handle) {
+        CurlDetail::checkCurl(curl_easy_setopt(handle, CURLOPT_SSL_VERIFYPEER,
+                                               settings.verify_peer ? 1L : 0L),
+                              "CURLOPT_SSL_VERIFYPEER");
+        if (!settings.ca_path.empty()) {
+            CurlDetail::checkCurl(
+                curl_easy_setopt(handle, CURLOPT_CAPATH, settings.ca_path.c_str()),
+                "CURLOPT_CAPATH");
         }
-        return size * nmemb;
-    };
-    curl_easy_setopt(curl_, CURLOPT_HEADERFUNCTION, headerfunc);
-    curl_easy_setopt(curl_, CURLOPT_WRITEFUNCTION, writeFunction);
-    curl_easy_setopt(curl_, CURLOPT_WRITEDATA, &response_string);
-    curl_easy_setopt(curl_, CURLOPT_HEADERDATA, &header_string);
-
-    res_ = curl_easy_perform(curl_);
-    active_stream_handler_.reset();
-
-    bool is_error = false;
-    std::string error_msg{};
-    if (res_ != CURLE_OK) {
-        is_error = true;
-        error_msg = "OpenAI curl_easy_perform() failed: " +
-                    std::string{curl_easy_strerror(res_)};
-        if (throw_exception_) {
-            throw std::runtime_error(error_msg);
+    }};
+    HttpResponse response;
+    CURLcode code = CURLE_OK;
+    TransportErrorCategory category = TransportErrorCategory::None;
+    std::string message;
+    try {
+        if (settings.proxy_url) {
+            client_.setProxy(*settings.proxy_url);
         }
-    }
-
-    // Capture HTTP error responses even when the transfer itself succeeded.
-    long http_code = 0;
-    curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &http_code);
-    if (http_code >= 400) {
-        is_error = true;
-        if (!error_msg.empty()) {
-            error_msg += "; ";
-        }
-
-        error_msg += "HTTP " + std::to_string(http_code);
-        if (!response_string.empty()) {
-            try {
-                const auto j = Json::parse(response_string);
-                if (j.contains("error")) {
-                    const auto &err = j["error"];
-                    if (err.contains("message") && err["message"].is_string()) {
-                        error_msg += ": " + err["message"].get<std::string>();
-                    } else {
-                        error_msg += ": " + err.dump();
-                    }
-                } else {
-                    error_msg += ": " + response_string;
-                }
-            } catch (...) {
-                // Not JSON; attach a trimmed body for debugging.
-                constexpr size_t kMaxSnippet = 512;
-                if (response_string.size() > kMaxSnippet) {
-                    error_msg +=
-                        ": " + response_string.substr(0, kMaxSnippet) + "...";
-                } else {
-                    error_msg += ": " + response_string;
-                }
-            }
-        }
-    }
-
-    Response out{response_string, is_error, error_msg};
-    out.http_code = http_code;
-    out.retry_after_seconds = parse_retry_after(header_string);
-    return out;
-}
-
-inline Response Session::streamRequest(std::string_view contentType,
-                                       StreamHandler handler,
-                                       StopPredicate should_stop) {
-    std::lock_guard<std::mutex> lock(mutex_request_);
-    stop_requested_ = false;
-    if (curl_) {
-        curl_easy_setopt(curl_, CURLOPT_HTTPGET, 0L);
-        curl_easy_setopt(curl_, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl_, CURLOPT_NOBODY, 0L);
-        curl_easy_setopt(curl_, CURLOPT_CUSTOMREQUEST, nullptr);
-    }
-
-    struct SListFreeAll {
-        void operator()(curl_slist *list) const noexcept {
-            if (list) {
-                curl_slist_free_all(list);
-            }
-        }
-    };
-    using slistptr_t = std::unique_ptr<curl_slist, SListFreeAll>;
-
-    slistptr_t headers{nullptr};
-    if (!contentType.empty()) {
-        headers.reset(curl_slist_append(
-            headers.release(),
-            (std::string("Content-Type: ").append(contentType)).c_str()));
-        if (contentType == "multipart/form-data") {
-            headers.reset(curl_slist_append(headers.release(), "Expect:"));
-        }
-    }
-    headers.reset(curl_slist_append(
-        headers.release(),
-        std::string{"Authorization: Bearer " + token_}.c_str()));
-    if (!organization_.empty()) {
-        headers.reset(curl_slist_append(
-            headers.release(),
-            std::string{"OpenAI-Organization: " + organization_}.c_str()));
-    }
-    if (!beta_.empty()) {
-        headers.reset(curl_slist_append(
-            headers.release(), std::string{"OpenAI-Beta: " + beta_}.c_str()));
-    }
-    curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, headers.get());
-    curl_easy_setopt(curl_, CURLOPT_URL, url_.c_str());
-    curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
-
-    active_stream_handler_ =
-        std::make_shared<StreamHandler>(std::move(handler));
-
-    // Streaming write callback: forward raw bytes to handler, which can abort.
-    std::string header_string;
-    std::string response_body; // capture raw body for error surfaces
-    struct StreamCtx {
-        Session *self;
-        std::string *body;
-        StopPredicate *should_stop;
-    } ctx{this, &response_body, &should_stop};
-
-    auto progress_fn = +[](void *userdata, curl_off_t, curl_off_t, curl_off_t,
-                           curl_off_t) -> int {
-        auto *ctx = static_cast<StreamCtx *>(userdata);
-        if (!ctx || !ctx->self) {
-            return 0;
-        }
-        if (ctx->self->stop_requested_) {
-            return 1;
-        }
-        if (ctx->should_stop && *ctx->should_stop && (*ctx->should_stop)()) {
-            ctx->self->stop_requested_ = true;
-            return 1;
-        }
-        return 0;
-    };
-    curl_easy_setopt(curl_, CURLOPT_XFERINFOFUNCTION, progress_fn);
-    curl_easy_setopt(curl_, CURLOPT_XFERINFODATA, &ctx);
-    curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
-
-    auto write_fn =
-        +[](char *ptr, size_t size, size_t nmemb, void *userdata) -> size_t {
-        const size_t total = size * nmemb;
-        auto *ctx = static_cast<StreamCtx *>(userdata);
-        if (!ctx || !ctx->self) {
-            return total;
-        }
-        auto *self = ctx->self;
-        auto fn_ptr = self->active_stream_handler_;
-        // Capture up to a reasonable limit for error messages.
-        if (ctx->body && ctx->body->size() < 16384) {
-            ctx->body->append(ptr, total);
-        }
-        if (!fn_ptr) {
-            return total;
-        }
-        StreamControl decision = StreamControl::Continue;
-        try {
-            decision = (*fn_ptr)(std::string(ptr, total));
-        } catch (...) {
-            decision = StreamControl::Stop;
-        }
-        switch (decision) {
-        case StreamControl::Continue:
-            return total;
-        case StreamControl::Pause:
-            curl_easy_pause(self->curl_, CURLPAUSE_RECV);
-            curl_easy_pause(self->curl_, CURLPAUSE_CONT);
-            return CURL_WRITEFUNC_PAUSE;
-        case StreamControl::Stop:
-        default:
-            self->stop_requested_ = true;
-            return 0; // abort transfer
-        }
-    };
-
-    auto headerfunc =
-        +[](char *ptr, size_t size, size_t nmemb, void *userdata) -> size_t {
-        try {
-            auto *s = static_cast<std::string *>(userdata);
-            s->append(ptr, size * nmemb);
-        } catch (...) {
-            // Handle any exceptions that may occur
-            // NOLINT
-        }
-        return size * nmemb;
-    };
-    curl_easy_setopt(curl_, CURLOPT_HEADERFUNCTION, headerfunc);
-    curl_easy_setopt(curl_, CURLOPT_HEADERDATA, &header_string);
-
-    curl_easy_setopt(curl_, CURLOPT_WRITEFUNCTION, write_fn);
-    curl_easy_setopt(curl_, CURLOPT_WRITEDATA, &ctx);
-
-    res_ = curl_easy_perform(curl_);
-
-    bool is_error = false;
-    std::string error_msg{};
-    const bool stopped_intentionally = stop_requested_;
-    stop_requested_ = false;
-    active_stream_handler_.reset();
-    if (res_ != CURLE_OK) {
-        if (res_ == CURLE_WRITE_ERROR && stopped_intentionally) {
-            is_error = false;
+        if (settings.ca_info.empty()) {
+            client_.setCaInfo(std::nullopt);
         } else {
-            is_error = true;
-            error_msg = "OpenAI stream curl_easy_perform() failed: " +
-                        std::string{curl_easy_strerror(res_)};
-            if (throw_exception_) {
-                throw std::runtime_error(error_msg);
-            }
+            client_.setCaInfo(std::filesystem::path{settings.ca_info});
         }
+        response = client_.request(
+            method, url, BearerAuth{settings.token}, headers,
+            Timeout{settings.total_timeout}, ConnectTimeout{settings.connect_timeout},
+            VerifySsl{settings.verify_host}, tls, std::forward<Args>(args)...);
+    } catch (const CurlError &error) {
+        code = error.code();
+        category = error.category();
+        response.status = error.httpStatus();
+        response.text = error.errorBody();
+        response.headers = error.headers();
+        response.partial = error.partialTransfer();
+        message = error.what();
     }
-
-    long http_code = 0;
-
-    curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &http_code);
-    if (http_code >= 400) {
-        is_error = true;
-        if (!error_msg.empty()) {
-            error_msg += "; ";
+    if (response.isError()) {
+        if (!message.empty()) {
+            message += "; ";
         }
-
-        error_msg += "HTTP " + std::to_string(http_code);
-        if (!response_body.empty()) {
-            try {
-                const auto j = Json::parse(response_body);
-                if (j.contains("error")) {
-                    const auto &err = j["error"];
-                    if (err.contains("message") && err["message"].is_string()) {
-                        error_msg += ": " + err["message"].get<std::string>();
-                    } else {
-                        error_msg += ": " + err.dump();
-                    }
-                } else {
-                    error_msg += ": " + response_body;
-                }
-            } catch (...) {
-                constexpr size_t kMaxSnippet = 512;
-                if (response_body.size() > kMaxSnippet) {
-                    error_msg +=
-                        ": " + response_body.substr(0, kMaxSnippet) + "...";
-                } else {
-                    error_msg += ": " + response_body;
-                }
-            }
-        }
+        message += httpErrorMessage(response);
     }
-
-    // Return captured body so callers can surface server-side errors.
-    Response out{response_body, is_error, error_msg};
-    out.http_code = http_code;
-    out.retry_after_seconds = parse_retry_after(header_string);
-    return out;
+    return {std::move(response.text), !message.empty(), std::move(message),
+            response.status, retryAfterSeconds(response), std::move(response.headers),
+            code, category, response.partial,
+            response.stoppedByCallback || category == TransportErrorCategory::Cancelled,
+            std::move(response.rawHeaders)};
 }
 
-inline std::string Session::easyEscape(const std::string &text) {
-    char *encoded_output =
-        curl_easy_escape(curl_, text.c_str(), static_cast<int>(text.length()));
-    const auto str = std::string{encoded_output};
-    curl_free(encoded_output);
-    return str;
+inline Response Session::post(const std::string &url, const std::string &body,
+                              const std::string &contentType) {
+    using namespace CurlRequestArgs;
+    if (contentType == "multipart/form-data") {
+        auto multipart = [this] {
+            std::lock_guard lock(settings_mutex_);
+            return std::exchange(multipart_, std::nullopt);
+        }();
+        if (!multipart) {
+            throw std::invalid_argument("Multipart POST requires setMultiformPart");
+        }
+        return request(HttpMethod::POST, url, *multipart);
+    }
+    if (contentType == "application/json") {
+        return request(HttpMethod::POST, url, CurlRequestArgs::Json{body});
+    }
+    return request(HttpMethod::POST, url, RawData{body, contentType});
+}
+
+inline Response Session::streamRequest(const std::string &url, std::string body,
+                                       CurlRequestArgs::OnSse on_sse,
+                                       const ChatStreamCallbacks &callbacks) {
+    using namespace CurlRequestArgs;
+    if (!callbacks.control) {
+        return request(HttpMethod::POST, url, CurlRequestArgs::Json{std::move(body)},
+                       std::move(on_sse), StopToken{callbacks.stop_token});
+    }
+
+    struct Progress {
+        const ChatStreamCallbacks &callbacks;
+        std::exception_ptr failure;
+
+        bool stopped() const {
+            return callbacks.stop_token.stop_requested() ||
+                   callbacks.control() == StreamControl::Stop;
+        }
+
+        static int check(void *context, curl_off_t, curl_off_t,
+                         curl_off_t, curl_off_t) noexcept {
+            auto &progress = *static_cast<Progress *>(context);
+            try {
+                return progress.stopped() ? 1 : 0;
+            } catch (...) {
+                progress.failure = std::current_exception();
+                return 1;
+            }
+        }
+    } progress{callbacks, {}};
+    if (progress.stopped()) {
+        return {{}, true, "Stream cancelled", 0, -1, {},
+                CURLE_ABORTED_BY_CALLBACK, TransportErrorCategory::Cancelled,
+                false, true, {}};
+    }
+
+    // Adapt the existing synchronous control predicate to libcurl progress
+    // notifications, including idle intervals.
+    const auto native_progress = WithCurl{[&](CURL *handle) {
+        CurlDetail::checkCurl(curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION,
+                                               &Progress::check),
+                              "CURLOPT_XFERINFOFUNCTION");
+        CurlDetail::checkCurl(curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &progress),
+                              "CURLOPT_XFERINFODATA");
+        CurlDetail::checkCurl(curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L),
+                              "CURLOPT_NOPROGRESS");
+    }};
+    auto response = request(HttpMethod::POST, url, CurlRequestArgs::Json{std::move(body)},
+                            std::move(on_sse), native_progress);
+    if (progress.failure) {
+        std::rethrow_exception(progress.failure);
+    }
+    return response;
 }
 
 // forward declaration for category structures
@@ -932,11 +606,11 @@ class OpenAI {
     OpenAI(const std::string &token = "", const std::string &organization = "",
            bool throw_exception = true, const std::string &api_base_url = "",
            const std::string &beta = "")
-        : session_{throw_exception}, token_{token}, organization_{organization},
-          throw_exception_{throw_exception} {
+        : throw_exception_{throw_exception} {
+        auto effective_token = token;
         if (token.empty()) {
             if (const char *env_p = std::getenv("OPENAI_API_KEY")) {
-                token_ = std::string{env_p};
+                effective_token = env_p;
             }
         }
         if (api_base_url.empty()) {
@@ -948,12 +622,8 @@ class OpenAI {
         } else {
             base_url = api_base_url;
         }
-        session_.setUrl(base_url);
-        session_.setToken(token_, organization_);
+        session_.setToken(effective_token, organization);
         session_.setBeta(beta);
-        session_.setTimeouts(std::chrono::milliseconds{5000},
-                             std::chrono::milliseconds{30000});
-        session_.setTlsOptions(true, true, "", "");
     }
 
     OpenAI(const OpenAI &) = delete;
@@ -999,7 +669,6 @@ class OpenAI {
         return *this;
     }
 
-    // void change_token(const std::string& token) { token_ = token; };
     auto &setThrowException(bool throw_exception) {
         throw_exception_ = throw_exception;
         return *this;
@@ -1014,46 +683,18 @@ class OpenAI {
 
     Json post(const std::string &suffix, const std::string &data,
               const std::string &contentType) {
-        setParameters(suffix, data, contentType);
-        auto response = session_.postPrepare(contentType);
-        if (response.is_error) {
-            trigger_error(response.error_message);
-        }
+        const auto url = requestUrl(suffix, data);
+        return parseResponse(session_.post(url, data, contentType));
+    }
 
-        Json json{};
-        if (isJson(response.text)) {
-
-            json = Json::parse(response.text);
-            checkResponse(json);
-        } else {
-#if OPENAI_VERBOSE_OUTPUT
-            std::cerr << "Response is not a valid JSON";
-            std::cout << "<< " << response.text << "\n";
-#endif
-        }
-
-        return json;
+    template <class... Parts>
+    Json postMultipart(const std::string &suffix,
+                       const CurlRequestArgs::Multipart<Parts...> &body) {
+        return parseResponse(session_.postMultipart(requestUrl(suffix, ""), body));
     }
 
     Json get(const std::string &suffix, const std::string &data = "") {
-        setParameters(suffix, data);
-        auto response = session_.getPrepare();
-        if (response.is_error) {
-            trigger_error(response.error_message);
-        }
-
-        Json json{};
-        if (isJson(response.text)) {
-            json = Json::parse(response.text);
-            checkResponse(json);
-        } else {
-#if OPENAI_VERBOSE_OUTPUT
-            std::cerr << "Response is not a valid JSON\n";
-            std::cout << "<< " << response.text << "\n";
-#endif
-            json = Json{{"Result", response.text}};
-        }
-        return json;
+        return parseResponse(session_.get(requestUrl(suffix, data)), true);
     }
 
     Json post(const std::string &suffix, const Json &json,
@@ -1062,76 +703,66 @@ class OpenAI {
     }
 
     Json del(const std::string &suffix) {
-        setParameters(suffix, "");
-        auto response = session_.deletePrepare();
-        if (response.is_error) {
-            trigger_error(response.error_message);
-        }
-
-        Json json{};
-        if (isJson(response.text)) {
-            json = Json::parse(response.text);
-            checkResponse(json);
-        } else {
-#if OPENAI_VERBOSE_OUTPUT
-            std::cerr << "Response is not a valid JSON\n";
-            std::cout << "<< " << response.text << "\n";
-#endif
-        }
-        return json;
+        return parseResponse(session_.del(requestUrl(suffix, "")));
     }
 
     std::string easyEscape(const std::string &text) {
-        return session_.easyEscape(text);
+        return RequestDetail::urlEncode(text);
     }
 
-    void debug() const { std::cout << token_ << '\n'; }
+    void debug() const { std::cout << session_.token() << '\n'; }
 
-    void setBaseUrl(const std::string &url) { base_url = url; }
+    void setBaseUrl(const std::string &url) {
+        std::lock_guard lock(base_url_mutex_);
+        base_url = url;
+    }
 
-    std::string getBaseUrl() const { return base_url; }
+    std::string getBaseUrl() const {
+        std::lock_guard lock(base_url_mutex_);
+        return base_url;
+    }
 
     // Streaming POST helper (SSE) used by high-level categories.
     void stream(const std::string &suffix, const Json &json,
                 const ChatStreamCallbacks &cb);
 
   private:
+    mutable std::mutex base_url_mutex_;
     std::string base_url;
 
-    void setParameters(const std::string &suffix, const std::string &data,
-                       const std::string &contentType = "") {
-        auto complete_url = base_url + suffix;
-        session_.setUrl(complete_url);
-
-        if (contentType != "multipart/form-data") {
-            session_.setBody(data);
-        }
-
+    std::string requestUrl(const std::string &suffix,
+                           [[maybe_unused]] const std::string &data) const {
+        auto url = getBaseUrl() + suffix;
 #if OPENAI_VERBOSE_OUTPUT
-        std::cout << "<< request: " << complete_url << "  " << data << '\n';
+        std::cout << "<< request: " << url << "  " << data << '\n';
 #endif
+        return url;
     }
 
-    void checkResponse(const Json &json) {
-        if (json.count("error")) {
-            auto reason = json["error"].dump();
-            trigger_error(reason);
-
+    Json parseResponse(Response response, bool keep_text = false) {
+        if (response.is_error) {
+            if (throw_exception_ && response.transport_code != CURLE_OK) {
+                throw CurlError(response.transport_code, response.error_message,
+                                static_cast<int>(response.http_code), response.headers,
+                                response.text, response.partial);
+            }
+            if (throw_exception_ && response.http_code >= 400) {
+                throw HttpError(std::move(response));
+            }
+            trigger_error(response.error_message);
+        }
+        auto json = Json::parse(response.text, nullptr, false);
+        if (json.is_discarded()) {
 #if OPENAI_VERBOSE_OUTPUT
-            std::cerr << ">> response error :\n" << json.dump(2) << "\n";
+            std::cerr << "Response is not a valid JSON\n";
+            std::cout << "<< " << response.text << "\n";
 #endif
+            return keep_text ? Json{{"Result", response.text}} : Json{};
         }
-    }
-
-    // as of now the only way
-    bool isJson(const std::string &data) {
-        bool rc = true;
-        try {
-            auto json = Json::parse(data); // throws if no json
-        } catch (std::exception &) {
-            rc = false;
+        if (!response.is_error && json.contains("error")) {
+            trigger_error(json.at("error").dump());
         }
-        return (rc);
+        return json;
     }
 
     void trigger_error(const std::string &msg) {
@@ -1160,9 +791,7 @@ class OpenAI {
 
   private:
     Session session_;
-    std::string token_;
-    std::string organization_;
-    bool throw_exception_;
+    std::atomic<bool> throw_exception_;
 };
 
 inline std::string bool_to_string(const bool b) {
@@ -1173,124 +802,80 @@ inline std::string bool_to_string(const bool b) {
 
 inline void OpenAI::stream(const std::string &suffix, const Json &json,
                            const ChatStreamCallbacks &cb) {
-    // Prepare request
-    const auto body = json.dump();
-    const auto complete_url = base_url + suffix;
-    session_.setUrl(complete_url);
-    session_.setBody(body);
+    auto body = json.dump();
+    const auto url = requestUrl(suffix, body);
 
-    std::atomic<StreamControl> control{StreamControl::Continue};
-    bool error_signalled = false;
     bool saw_done = false;
-
-    auto on_event = [&](const _detail::SseEvent &ev) {
-        static constexpr std::string_view done_token = "[DONE]";
-        if (ev.data == done_token) {
+    bool saw_event = false;
+    std::optional<StreamError> protocol_error;
+    auto on_sse = CurlRequestArgs::OnSse{[&](const ::SseEvent &event) {
+        if (cb.stop_token.stop_requested() ||
+            (cb.control && cb.control() == StreamControl::Stop)) {
+            return ::StreamControl::Stop;
+        }
+        if (event.data == "[DONE]") {
             saw_done = true;
-            if (cb.on_done)
-                cb.on_done();
-            return;
+            return ::StreamControl::Stop;
         }
-        StreamControl decision = StreamControl::Continue;
-        try {
-            auto parsed = Json::parse(ev.data);
-            if (cb.on_data) {
-                decision = cb.on_data(parsed);
+        saw_event = true;
+        auto chunk = Json::parse(event.data, nullptr, event.event != "error");
+        if (event.event == "error" || chunk.contains("error")) {
+            protocol_error.emplace();
+            if (chunk.contains("error")) {
+                protocol_error->message = providerErrorMessage(chunk.at("error"));
+            } else {
+                protocol_error->message = event.data;
             }
-        } catch (const std::exception &e) {
-            decision = StreamControl::Stop;
-            if (cb.on_error && !error_signalled) {
-                cb.on_error(StreamError{e.what(), {}, 0, -1});
-                error_signalled = true;
-            }
+            protocol_error->raw_body = event.data;
+            return ::StreamControl::Stop;
         }
-        if (cb.control) {
-            auto ext = cb.control();
-            if (ext != StreamControl::Continue) {
-                decision = ext;
-            }
+        if (cb.on_data && cb.on_data(chunk) == StreamControl::Stop) {
+            return ::StreamControl::Stop;
         }
-        if (decision == StreamControl::Pause) {
-            decision = StreamControl::Continue; // No safe pause/resume without
-                                                // external driver
-        }
-        control.store(decision);
-    };
+        // Pause has historically been transient for OpenAI callbacks.
+        return ::StreamControl::Continue;
+    }};
 
-    _detail::SseParser parser(on_event);
-
-    auto handler = [&](std::string_view raw) -> StreamControl {
-        // External control hook takes priority; if it wants to pause/stop we
-        // honor it without touching parser state.
-        if (cb.control) {
-            auto ext = cb.control();
-            if (ext != StreamControl::Continue) {
-                control.store(ext);
-                return ext == StreamControl::Pause ? StreamControl::Continue
-                                                   : ext;
-            }
-        }
-
-        auto current = control.load();
-        if (current == StreamControl::Pause) {
-            control.store(StreamControl::Continue);
-            current = StreamControl::Continue;
-        }
-        if (current == StreamControl::Stop) {
-            return StreamControl::Stop;
-        }
-        try {
-            if (!parser.feed(raw, [&] {
-                    return control.load() == StreamControl::Stop;
-                })) {
-                control.store(StreamControl::Stop);
-                return StreamControl::Stop;
-            }
-        } catch (const std::exception &e) {
-            control.store(StreamControl::Stop);
-            if (cb.on_error && !error_signalled) {
-                cb.on_error(StreamError{e.what(), {}, 0, -1});
-                error_signalled = true;
-            }
-            return StreamControl::Stop;
-        }
-
-        // If on_data set Pause, make it transient unless an external control
-        // callback exists to explicitly manage the paused state.
-        current = control.load();
-        if (current == StreamControl::Pause) {
-            control.store(StreamControl::Continue);
-            current = StreamControl::Continue;
-        }
-        return current;
-    };
-
+    Response response{};
     try {
-        const auto resp =
-            session_.streamRequest("application/json", handler, [&] {
-                return control.load() == StreamControl::Stop;
-            });
-        const bool stopped_by_user = !resp.is_error && !error_signalled &&
-                                     control.load() == StreamControl::Stop;
-
-        if (resp.is_error && cb.on_error && !error_signalled) {
-            cb.on_error(StreamError{resp.error_message, resp.text,
-                                    resp.http_code, resp.retry_after_seconds});
-            error_signalled = true;
-        } else if (stopped_by_user) {
-            if (cb.on_done)
-                cb.on_done();
-            saw_done = true;
-        } else if (!saw_done && cb.on_done &&
-                   control.load() == StreamControl::Continue) {
-            cb.on_done();
-        }
-    } catch (const std::exception &e) {
-        if (cb.on_error) {
-            cb.on_error(StreamError{e.what(), {}, 0, -1});
-        } else {
+        response = session_.streamRequest(url, std::move(body), std::move(on_sse), cb);
+    } catch (const std::exception &error) {
+        if (!cb.on_error) {
             throw;
         }
+        StreamError failure;
+        failure.message = error.what();
+        cb.on_error(failure);
+        return;
+    }
+    if (saw_done && !response.is_error) {
+        if (cb.on_done) {
+            cb.on_done();
+        }
+        return;
+    }
+
+    const bool has_protocol_error = protocol_error.has_value();
+    StreamError failure = has_protocol_error ? std::move(*protocol_error)
+                                            : StreamError{};
+    if (!has_protocol_error) {
+        failure.message = response.cancelled ? "Stream cancelled" :
+            response.is_error ? response.error_message :
+                                "OpenAI stream ended before [DONE]";
+        failure.raw_body = std::move(response.text);
+    }
+    failure.http_code = response.http_code;
+    failure.retry_after_seconds = response.retry_after_seconds;
+    failure.headers = std::move(response.headers);
+    failure.raw_headers = std::move(response.raw_headers);
+    failure.transport_code = response.transport_code;
+    failure.transport_category = response.transport_category;
+    failure.partial = response.partial || saw_event;
+    failure.cancelled = response.cancelled && !has_protocol_error;
+    if (cb.on_error) {
+        cb.on_error(failure);
+    } else if (!failure.cancelled) {
+        trigger_error(failure.message);
     }
 }
 
@@ -1599,11 +1184,9 @@ inline Json CategoryAudio::transcribe(Json input) {
         }
         return temp;
     };
-    openai_.setMultiformPart({"file", input["file"].get<std::string>()},
-                             lambda());
-
-    return openai_.post("audio/transcriptions", std::string{""},
-                        "multipart/form-data");
+    return openai_.postMultipart(
+        "audio/transcriptions",
+        fileMultipart({"file", input["file"].get<std::string>()}, lambda()));
 }
 
 // POST https://api.openai.com/v1/audio/translations
@@ -1628,11 +1211,9 @@ inline Json CategoryAudio::translate(Json input) {
         }
         return temp;
     };
-    openai_.setMultiformPart({"file", input["file"].get<std::string>()},
-                             lambda());
-
-    return openai_.post("audio/translations", std::string{""},
-                        "multipart/form-data");
+    return openai_.postMultipart(
+        "audio/translations",
+        fileMultipart({"file", input["file"].get<std::string>()}, lambda()));
 }
 
 // POST https://api.openai.com/v1/translations
@@ -1673,16 +1254,15 @@ inline Json CategoryImage::edit(Json input) {
     if (input.contains("user")) {
         user = input["user"].get<std::string>();
     }
-    openai_.setMultiformPart(
-        {"image", input["image"].get<std::string>()},
-        std::map<std::string, std::string>{{"prompt", prompt},
-                                           {"mask", mask},
-                                           {"n", std::to_string(n)},
-                                           {"size", size},
-                                           {"response_format", response_format},
-                                           {"user", user}});
-
-    return openai_.post("images/edits", std::string{""}, "multipart/form-data");
+    return openai_.postMultipart(
+        "images/edits",
+        fileMultipart({"image", input["image"].get<std::string>()},
+                      {{"prompt", prompt},
+                       {"mask", mask},
+                       {"n", std::to_string(n)},
+                       {"size", size},
+                       {"response_format", response_format},
+                       {"user", user}}));
 }
 
 // POST https://api.openai.com/v1/images/variations
@@ -1706,15 +1286,13 @@ inline Json CategoryImage::variation(Json input) {
     if (input.contains("user")) {
         user = input["user"].get<std::string>();
     }
-    openai_.setMultiformPart(
-        {"image", input["image"].get<std::string>()},
-        std::map<std::string, std::string>{{"n", std::to_string(n)},
-                                           {"size", size},
-                                           {"response_format", response_format},
-                                           {"user", user}});
-
-    return openai_.post("images/variations", std::string{""},
-                        "multipart/form-data");
+    return openai_.postMultipart(
+        "images/variations",
+        fileMultipart({"image", input["image"].get<std::string>()},
+                      {{"n", std::to_string(n)},
+                       {"size", size},
+                       {"response_format", response_format},
+                       {"user", user}}));
 }
 
 inline Json CategoryEmbedding::create(Json input) {
@@ -1724,12 +1302,9 @@ inline Json CategoryEmbedding::create(Json input) {
 inline Json CategoryFile::list() { return openai_.get("files"); }
 
 inline Json CategoryFile::upload(Json input) {
-    openai_.setMultiformPart(
-        {"file", input["file"].get<std::string>()},
-        std::map<std::string, std::string>{
-            {"purpose", input["purpose"].get<std::string>()}});
-
-    return openai_.post("files", std::string{""}, "multipart/form-data");
+    return openai_.postMultipart(
+        "files", fileMultipart({"file", input["file"].get<std::string>()},
+                               {{"purpose", input["purpose"].get<std::string>()}}));
 }
 
 inline Json CategoryFile::del(const std::string &file_id) {
@@ -1779,6 +1354,7 @@ inline Json CategoryModeration::create(Json input) {
 // Public interface
 
 using _detail::OpenAI;
+using _detail::HttpError;
 
 // instance
 using _detail::instance;

@@ -1,4 +1,4 @@
-#include "openai.hpp"
+#include <openai/openai.hpp>
 
 #include <iostream>
 #include <string>
@@ -19,7 +19,6 @@ int main() {
     };
 
     std::string assembled;
-    bool paused_once = false;
 
     openai::chat().stream(
         request,
@@ -37,23 +36,14 @@ int main() {
                     const auto piece = delta["content"].get<std::string>();
                     assembled += piece;
                     std::cout << piece << std::flush;
-                    /*if (!paused_once) {
-                        paused_once = true;
-                        std::cout << " [pause]\n";
-                        return openai::StreamControl::Pause;
-                    }*/
-                    /*if (assembled.size() > 180) {
-                        std::cout << " [stop]\n";
-                        return openai::StreamControl::Stop; // demo early stop
-                    }*/
                 }
                 return openai::StreamControl::Continue;
             },
             // on_done
             [&] { std::cout << "\n\nFull message: " << assembled << "\n"; },
             // on_error
-            [&](const std::string &err) {
-                std::cerr << "\n[stream error] " << err << "\n";
+            [](const openai::StreamError &err) {
+                std::cerr << "\n[stream error] " << err.message << "\n";
             },
             // control hook (not used here)
             {}});

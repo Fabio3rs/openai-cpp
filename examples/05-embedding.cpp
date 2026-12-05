@@ -1,4 +1,4 @@
-#include "openai.hpp"
+#include <openai/openai.hpp>
 
 #include <iostream>
 

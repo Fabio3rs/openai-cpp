@@ -1,19 +1,18 @@
 # OpenAI C++ library 
 
-[![Language](https://img.shields.io/badge/language-C++-blue.svg)](https://isocpp.org/)  [![Standard](https://img.shields.io/badge/c%2B%2B-11-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B#Standardization) [![License](https://img.shields.io/github/license/mashape/apistatus.svg)](https://opensource.org/licenses/MIT) ![Github worflow](https://github.com/olrea/openai-cpp/actions/workflows/cmake.yml/badge.svg)
+[![Language](https://img.shields.io/badge/language-C++-blue.svg)](https://isocpp.org/)  [![Standard](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B20) [![License](https://img.shields.io/github/license/mashape/apistatus.svg)](https://opensource.org/licenses/MIT) ![Github worflow](https://github.com/olrea/openai-cpp/actions/workflows/cmake.yml/badge.svg)
  [![GitHub version](https://badge.fury.io/gh/olrea%2Fopenai-cpp.svg)](https://github.com/olrea/openai-cpp/releases) 
 
 ## A lightweight header only modern C++ library
 
 OpenAI-C++ library is a **community-maintained** library which provides convenient access to the [OpenAI API](https://openai.com/api/) from applications written in the C++ language.  
-The library is small with two header files (only one if you already use Nlohmann Json).
+The SDK exposes a header-only CMake target and uses cpprequests for HTTP and SSE transport.
 
 ## Requirements
 
-No special requirement. You should already have these :
-
-+ C++11/C++14/C++17/C++20 compatible compiler
-+ [libcurl](https://curl.se/libcurl/) (check [Install curl](https://everything.curl.dev/get) to make sure you have the development package)
+- C++20 and CMake 3.18 or newer.
+- cpprequests with its libcurl backend. The pinned build requires libcurl 7.85 or newer.
+- POCO and the cpprequests JSON helpers are optional.
 
 ## OpenAI C++ current implementation
 
@@ -45,12 +44,47 @@ The library should implement all requests on [OpenAI references](https://platfor
 | API audio | [Create translation](https://platform.openai.com/docs/api-reference/audio/create) ✅ | [11-audio.cpp](examples/11-audio.cpp) |
 | API moderation | [Create moderation](https://platform.openai.com/docs/api-reference/moderations/create) ✅ | [12-moderation.cpp](examples/11-moderation.cpp) |
 
-## Installation
+## CMake integration
 
-The library consists of two files: [include/openai/openai.hpp](https://github.com/olrea/openai-cpp/blob/main/include/openai/openai.hpp) and [include/openai/nlohmann/json.hpp](https://github.com/olrea/openai-cpp/blob/main/include/openai/nlohmann/json.hpp).  
-Just copy the [include/openaicpp](https://github.com/olrea/openai-cpp/tree/main/include/openai) folder in your project and you can use `#include "openai.hpp"` in your code. That is all.  
+Add the SDK to your CMake build and link its public target.
 
-> Note: **OpenAI-CPP** uses [Nlohmann Json](https://github.com/nlohmann/json) which is available in `include/json.hpp`. Feel free to use your own copy for faster compile time build. 
+```cmake
+add_subdirectory(vendor/openai-cpp)
+target_link_libraries(my_app PRIVATE openai::openai-cpp)
+```
+
+Include the SDK with `#include <openai/openai.hpp>`. CMake resolves cpprequests in this order.
+
+1. Reuse a visible `cpprequests::cpprequests` target. Add cpprequests in the parent before the SDK to control its revision and features.
+2. Use the checkout specified by `OPENAI_CPP_CPPREQUESTS_SOURCE_DIR`. An invalid checkout or missing target stops configuration.
+3. Look for an installed CMake package with `find_package(cpprequests CONFIG QUIET)` when `OPENAI_CPP_FIND_CPPREQUESTS` is `ON` (the default). Set `CMAKE_PREFIX_PATH` to a custom installation prefix.
+4. Use FetchContent when `OPENAI_CPP_FETCH_CPPREQUESTS` is `ON`. The default is `OFF`. The SDK declares an immutable revision and CMake honors a declaration already supplied by the consumer, `FETCHCONTENT_SOURCE_DIR_CPPREQUESTS`, and registered dependency providers.
+5. Stop configuration with instructions for supplying the dependency.
+
+For an offline configure, provide the target, a checkout, or a preinstalled package. To exercise FetchContent offline, enable it and point `FETCHCONTENT_SOURCE_DIR_CPPREQUESTS` at a checkout. If both find and fetch are enabled, a package found in step 3 takes precedence.
+
+```sh
+cmake -S . -B build \
+  -DOPENAI_CPP_CPPREQUESTS_SOURCE_DIR=/path/to/cpprequests \
+  -DOPENAI_CPP_BUILD_EXAMPLES=ON
+cmake --build build
+```
+
+The SDK supplies curl-only defaults when it adds cpprequests and the consumer has left its feature settings undefined. Set `CPPREQUESTS_ENABLE_POCO` or `CPPREQUESTS_ENABLE_JSON` before adding the SDK to choose optional features.
+
+### JSON
+
+If `nlohmann_json::nlohmann_json` is already visible, the SDK links it. The header includes an accessible external `<nlohmann/json.hpp>` first, including the one provided by a JSON-enabled cpprequests target, and falls back to the bundled 3.11.2 header only when the external header is unavailable and cpprequests JSON support is off. In a build with multiple consumers, supply the same nlohmann/json headers and configuration macros to all translation units. The SDK serializes JSON before passing the payload to cpprequests.
+
+### Transfers and callbacks
+
+Independent clients can transfer concurrently. A client serializes its transfers and snapshots transport settings at the start of each request. Settings getters and setters can be called from callbacks and affect subsequent transfers. A callback must return before starting another transfer on the same client. The legacy two-step `setMultiformPart` and `post` sequence requires external synchronization. `postMultipart` takes a complete cpprequests multipart body in one call and supports both file paths and binary memory.
+
+Streaming calls `on_done` after the provider sends `[DONE]`. Early EOF reports an error. Returning `StreamControl::Stop`, requesting the callback set's `stop_token`, or returning `Stop` from its legacy `control` function reports `StreamError::cancelled`. `Pause` continues delivery for compatibility with existing callers. Stream errors expose status, headers, response body when available, Retry-After, transport category and code, and the partial-transfer flag. The caller controls retries.
+
+With exceptions enabled, conventional HTTP failures raise `openai::HttpError` with status, headers, body, and Retry-After. Transport failures raise `CurlError` with the libcurl error code and cpprequests transport category.
+
+The SDK maps proxy, CA file, and timeouts to cpprequests. The CA directory and independent peer/host verification use the libcurl option hook. The same hook adapts the legacy control function during idle transfers. New callers may use `std::stop_token` for cancellation.
 
 ## Usage
 
@@ -65,7 +99,7 @@ export OPENAI_API_KEY='sk-...'
 The following code is available at [examples/00-showcase.cpp](examples/00-showcase.cpp).
 
 ```cpp
-#include "openai.hpp"
+#include <openai/openai.hpp>
 #include <iostream>
 
 int main() {

@@ -74,7 +74,118 @@ The SDK supplies curl-only defaults when it adds cpprequests and the consumer ha
 
 ### JSON
 
-If `nlohmann_json::nlohmann_json` is already visible, the SDK links it. The header includes an accessible external `<nlohmann/json.hpp>` first, including the one provided by a JSON-enabled cpprequests target, and falls back to the bundled 3.11.2 header only when the external header is unavailable and cpprequests JSON support is off. In a build with multiple consumers, supply the same nlohmann/json headers and configuration macros to all translation units. The SDK serializes JSON before passing the payload to cpprequests.
+Set `OPENAI_CPP_JSON_POLICY` when configuring.
+
+| Policy | Selected provider |
+| --- | --- |
+| `auto` (default) | Reuses a visible `nlohmann_json::nlohmann_json` target, looks for the CMake package, then falls back to the bundled 3.11.2 header. |
+| `external` | Requires the target or CMake package. |
+| `bundled` | Uses the bundled 3.11.2 header and requires cpprequests built with its JSON support disabled. |
+
+CMake records the selected provider in the generated `openai/openai_config.hpp`. Headers and the named module use the same configuration. Use consistent nlohmann/json headers and configuration macros across translation units.
+
+### Install and consume
+
+With cpprequests installed, configure and install the SDK to your chosen prefix. Use `-DOPENAI_CPP_CPPREQUESTS_SOURCE_DIR=/path/to/cpprequests` to build the SDK against a source checkout. Install cpprequests separately for installed consumers.
+
+```sh
+cmake --preset release -DCMAKE_PREFIX_PATH=/path/to/dependencies
+cmake --build --preset release
+cmake --install build/release --prefix /path/to/sdk
+```
+
+```cmake
+find_package(openai-cpp 0.1 CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE openai::openai-cpp)
+```
+
+Add the SDK and dependency prefixes to `CMAKE_PREFIX_PATH` for CMake, or their `lib/pkgconfig` directories to `PKG_CONFIG_PATH` for pkg-config. The latter resolves cpprequests and, for the external JSON variant, `nlohmann_json` transitively.
+
+```sh
+c++ -std=c++20 $(pkg-config --cflags openai-cpp) main.cpp $(pkg-config --libs openai-cpp)
+```
+
+Use `cpack --preset release` for an archive or `cpack --preset release -G DEB` on Debian-based systems. Packages include the MIT license and a JSON dependency inventory under `share/doc/openai-cpp`.
+
+### Named module and cxx_execute
+
+Configure with the `modules` preset (or `-DOPENAI_CPP_BUILD_MODULES=ON`) using Ninja and a toolchain with C++20 module scanning. Use CMake 3.28.4 or later for installed module consumers. Build cpprequests and any other C++ dependencies with the same standard library as the application.
+
+#### CMake application
+
+Save this as `main.cpp`.
+
+```cpp
+#include <iostream>
+
+import openai;
+
+int main() {
+    openai::start();
+    std::cout << openai::model().list().dump(2) << '\n';
+}
+```
+
+Place this `CMakeLists.txt` next to it.
+
+```cmake
+cmake_minimum_required(VERSION 3.28.4)
+project(list_openai_models LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_EXTENSIONS OFF)
+find_package(openai-cpp CONFIG REQUIRED COMPONENTS modules)
+
+add_executable(list_models main.cpp)
+target_link_libraries(list_models PRIVATE openai::modules)
+```
+
+Set `OPENAI_API_KEY` in your environment, then build and run.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="/path/to/sdk;/path/to/dependencies"
+cmake --build build
+./build/list_models
+```
+
+CMake builds the BMI from the installed interface. Set `CMAKE_CXX_STANDARD` and `CMAKE_CXX_EXTENSIONS` before `find_package` to select the dialect for both the module and the application.
+
+#### cxx_execute script
+
+[examples/cxx_execute/models.cpp](examples/cxx_execute/models.cpp) lists models using `std::println` from the standard library module.
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+
+import std;
+import dotenv;
+import openai;
+
+int main() {
+    openai::start();
+    auto models = openai::model().list();
+    std::println("{}", models.dump(2));
+}
+```
+
+Install cpprequests, the SDK with modules enabled, and a dotenv installation that advertises its module through pkg-config. Put their pkg-config directories on `PKG_CONFIG_PATH` and set `OPENAI_API_KEY` in your environment. The following command selects Clang 23 and libc++.
+
+```sh
+cxx_execute --compiler /path/to/clang++ --cxxflag=-stdlib=libc++ examples/cxx_execute/models.cpp
+```
+
+The launcher discovers the `openai` and `dotenv` interfaces and obtains the transitive linker flags from pkg-config. Once the compiler and its flags are configured in cxx_execute, the script's shebang works directly.
+
+### Conan 2
+
+Create the supplied cpprequests recipe first, then create the SDK package. Use a Conan profile with C++20 or later.
+
+```sh
+conan create packaging/conan/cpprequests -s compiler.cppstd=20 --build=missing
+conan create . -s compiler.cppstd=20 --build=missing
+```
+
+Require `openai-cpp/0.1.0` and use the `openai::openai-cpp` target with CMakeDeps. The recipe defaults to external JSON. Set `-o "openai-cpp/*:json=bundled"` to use the bundled JSON instead. Use the native CMake installation for named module distribution.
 
 ### Transfers and callbacks
 

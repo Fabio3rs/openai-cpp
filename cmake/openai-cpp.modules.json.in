@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "revision": 1,
+  "modules": [
+    {
+      "logical-name": "openai",
+      "source-path": "@manifest_source@",
+      "is-interface": true,
+      "is-std-library": false,
+      "_openai_cpp": {
+        "pkg-config": "openai-cpp",
+        "cmake-target": "openai::modules",
+        "imports": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+prefix=@pc_prefix@
+includedir=@pc_includedir@
+libdir=@pc_libdir@
+json_provider=@OPENAI_CPP_JSON_PROVIDER@
+@pc_modules@
+Name: openai-cpp
+Description: @PROJECT_DESCRIPTION@
+Version: @PROJECT_VERSION@
+Requires: cpprequests@pc_json@
+Cflags: -I"${includedir}"

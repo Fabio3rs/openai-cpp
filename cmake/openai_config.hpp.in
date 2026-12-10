@@ -1,0 +1,3 @@
+#pragma once
+
+#cmakedefine01 OPENAI_CPP_USE_EXTERNAL_JSON

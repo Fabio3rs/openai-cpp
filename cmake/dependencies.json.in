@@ -1,0 +1,21 @@
+{
+  "project": "openai-cpp",
+  "version": "@PROJECT_VERSION@",
+  "dependencies": [
+    {
+      "name": "cpprequests",
+      "source": "@OPENAI_CPP_CPPREQUESTS_PROVIDER@",
+      "version": "@OPENAI_CPP_CPPREQUESTS_VERSION@",
+      "revision": "@OPENAI_CPP_CPPREQUESTS_REVISION@"
+    },
+    {
+      "name": "libcurl",
+      "relationship": "transitive through cpprequests"
+    },
+    {
+      "name": "nlohmann/json",
+      "source": "@OPENAI_CPP_JSON_PROVIDER@",
+      "version": "@OPENAI_CPP_JSON_VERSION@"
+    }
+  ]
+}

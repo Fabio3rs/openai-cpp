@@ -1,0 +1,28 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OPENAI_CPP_INSTALL": "ON"
+      }
+    },
+    {
+      "name": "modules",
+      "inherits": "release",
+      "cacheVariables": { "OPENAI_CPP_BUILD_MODULES": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "modules", "configurePreset": "modules" }
+  ],
+  "packagePresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "modules", "configurePreset": "modules" }
+  ]
+}

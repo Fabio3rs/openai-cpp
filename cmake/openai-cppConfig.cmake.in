@@ -1,0 +1,28 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+if(NOT TARGET cpprequests::cpprequests)
+    find_dependency(cpprequests CONFIG)
+endif()
+if(@OPENAI_CPP_USE_EXTERNAL_JSON@ AND NOT TARGET nlohmann_json::nlohmann_json)
+    find_dependency(nlohmann_json CONFIG)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/openai-cppTargets.cmake")
+set(openai-cpp_modules_FOUND FALSE)
+if(@OPENAI_CPP_BUILD_MODULES@ AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.28.4)
+    include("${CMAKE_CURRENT_LIST_DIR}/openai-cppModulesTargets.cmake")
+    set(openai-cpp_modules_FOUND TRUE)
+    # CMake builds imported BMIs separately from the importing target.
+    if(DEFINED CMAKE_CXX_STANDARD AND CMAKE_CXX_STANDARD GREATER 20)
+        set_property(TARGET openai::modules PROPERTY CXX_STANDARD ${CMAKE_CXX_STANDARD})
+        target_compile_features(openai::modules INTERFACE cxx_std_${CMAKE_CXX_STANDARD})
+    endif()
+    if(DEFINED CMAKE_CXX_EXTENSIONS)
+        set_property(TARGET openai::modules PROPERTY CXX_EXTENSIONS ${CMAKE_CXX_EXTENSIONS})
+    endif()
+elseif("modules" IN_LIST openai-cpp_FIND_COMPONENTS)
+    set(openai-cpp_NOT_FOUND_MESSAGE
+        "The modules component requires an installation built with OPENAI_CPP_BUILD_MODULES and CMake 3.28.4 or newer")
+endif()
+check_required_components(openai-cpp)

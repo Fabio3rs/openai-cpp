@@ -46,9 +46,24 @@
 #include <utility>
 #include <vector>
 
+#if __has_include(<openai/openai_config.hpp>)
+#include <openai/openai_config.hpp>
+#endif
 #include <CurlHttpRequest.hpp>
 
-#if defined(CPPREQUEST_ENABLE_NLOHMANN_JSON) || __has_include(<nlohmann/json.hpp>)
+#if defined(OPENAI_CPP_USE_EXTERNAL_JSON)
+#if OPENAI_CPP_USE_EXTERNAL_JSON
+#include <nlohmann/json.hpp>
+#else
+#if defined(CPPREQUEST_ENABLE_NLOHMANN_JSON)
+#error "Bundled OpenAI JSON requires cpprequests built without nlohmann/json"
+#endif
+#include "nlohmann/json.hpp"
+#if NLOHMANN_JSON_VERSION_MAJOR != 3 || NLOHMANN_JSON_VERSION_MINOR != 11 || NLOHMANN_JSON_VERSION_PATCH != 2
+#error "The configured OpenAI SDK requires its bundled nlohmann/json 3.11.2"
+#endif
+#endif
+#elif defined(CPPREQUEST_ENABLE_NLOHMANN_JSON) || __has_include(<nlohmann/json.hpp>)
 #include <nlohmann/json.hpp>
 #else
 #include "nlohmann/json.hpp"
@@ -134,9 +149,9 @@ class Session {
         std::lock_guard lock(settings_mutex_);
         settings_.beta = beta;
     }
-    std::string token() const {
+    bool hasToken() const {
         std::lock_guard lock(settings_mutex_);
-        return settings_.token;
+        return !settings_.token.empty();
     }
     void setTlsOptions(bool verify_peer, bool verify_host,
                        const std::string &ca_info, const std::string &ca_path);
@@ -710,7 +725,7 @@ class OpenAI {
         return RequestDetail::urlEncode(text);
     }
 
-    void debug() const { std::cout << session_.token() << '\n'; }
+    void debug() const { std::cout << (session_.hasToken() ? "[redacted]\n" : "\n"); }
 
     void setBaseUrl(const std::string &url) {
         std::lock_guard lock(base_url_mutex_);

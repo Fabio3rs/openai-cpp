@@ -48,3 +48,51 @@ jobs:
           sudo apt-get install -y libcurl4-openssl-dev
       - name: Build against the pinned remote revision
         run: python3 tests/resolver/run_matrix.py --pinned
+
+  installed-consumers:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        json: [bundled, external]
+    env:
+      CC: clang-18
+      CXX: clang++-18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 clang-tools-18 ninja-build libcurl4-openssl-dev nlohmann-json3-dev
+      - name: Install cpprequests
+        run: |
+          revision=$(sed -n 's/^[[:space:]]*GIT_TAG \([0-9a-f]*\)$/\1/p' cmake/ResolveCppRequests.cmake)
+          git init "$RUNNER_TEMP/cpprequests"
+          git -C "$RUNNER_TEMP/cpprequests" fetch --depth=1 https://github.com/Fabio3rs/cpprequests.git "$revision"
+          git -C "$RUNNER_TEMP/cpprequests" checkout --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/cpprequests" -B transport -G Ninja \
+            -DCPPREQUESTS_ENABLE_POCO=OFF -DCPPREQUESTS_ENABLE_JSON=OFF \
+            -DCPPREQUESTS_BUILD_TESTS=OFF -DCPPREQUESTS_BUILD_EXAMPLES=OFF \
+            -DCPPREQUESTS_ENABLE_SANITIZERS=OFF -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build transport --parallel 2
+          cmake --install transport --prefix "$RUNNER_TEMP/prefix"
+      - name: Build, package and install the SDK
+        run: |
+          cmake --preset modules -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/prefix" \
+            -DOPENAI_CPP_JSON_POLICY=${{ matrix.json }} -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build --preset modules --parallel 2
+          cpack --preset modules
+          cmake --install build/modules --prefix "$RUNNER_TEMP/prefix"
+          mv "$RUNNER_TEMP/prefix" "$RUNNER_TEMP/relocated"
+      - name: Compile against the relocated installation
+        run: |
+          prefix="$RUNNER_TEMP/relocated"
+          for mode in ON OFF; do
+            cmake -S tests/consumers -B "consumer-$mode" -G Ninja \
+              -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_CXX_STANDARD=23 -DTEST_MODULE="$mode"
+            cmake --build "consumer-$mode" --parallel 2
+            ctest --test-dir "consumer-$mode" --output-on-failure
+          done
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+          "$CXX" -std=c++20 $(pkg-config --cflags openai-cpp) tests/consumers/header.cpp \
+            $(pkg-config --libs openai-cpp) -o "$RUNNER_TEMP/pkgconfig-consumer"
+          "$RUNNER_TEMP/pkgconfig-consumer"

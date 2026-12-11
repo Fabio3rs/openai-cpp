@@ -109,7 +109,33 @@ Use `cpack --preset release` for an archive or `cpack --preset release -G DEB` o
 
 ### Named module and cxx_execute
 
-Configure with the `modules` preset (or `-DOPENAI_CPP_BUILD_MODULES=ON`) using Ninja and a toolchain with C++20 module scanning. Use CMake 3.28.4 or later for installed module consumers. Build cpprequests and any other C++ dependencies with the same standard library as the application.
+Configure with the `modules` preset (or `-DOPENAI_CPP_BUILD_MODULES=ON`) using Ninja and a toolchain with C++20 module scanning. Use CMake 3.28.4 or later for installed module consumers. With Clang, make sure the matching `clang-scan-deps` is available. Use the same compiler, standard library, and ABI settings for the SDK, its C++ dependencies, and the application.
+
+#### User-local installation on Linux
+
+Install to `~/.local` without `sudo`. Run these exports in the shell where you build and use the SDK, or add them to your shell startup file. CMake uses `CMAKE_PREFIX_PATH` to find installed packages. `pkg-config` and `cxx_execute` use `PKG_CONFIG_PATH` to find package metadata.
+
+```sh
+# User-local C/C++ development packages
+export CMAKE_PREFIX_PATH="$HOME/.local${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+export PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig:$HOME/.local/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+```
+
+Install cpprequests with its libcurl backend before building the SDK. The commands below use Clang 23.1.2 with libc++ and assume the matching Clang tools are on `PATH`. Run them from the openai-cpp checkout.
+
+```sh
+cmake -S . -B build/local -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local" \
+  -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCMAKE_CXX_COMPILER="$(command -v clang++)" \
+  -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+  -DOPENAI_CPP_BUILD_MODULES=ON
+cmake --build build/local --parallel
+cmake --install build/local
+```
+
+The install places the module archive in `~/.local/lib`, the `openai` interface in `~/.local/share/openai-cpp/modules`, and the CMake and pkg-config metadata in `~/.local/lib/cmake/openai-cpp` and `~/.local/lib/pkgconfig`, respectively.
 
 #### CMake application
 
@@ -140,10 +166,13 @@ add_executable(list_models main.cpp)
 target_link_libraries(list_models PRIVATE openai::modules)
 ```
 
-Set `OPENAI_API_KEY` in your environment, then build and run.
+From the application directory, build with the same toolchain used above. The exported `CMAKE_PREFIX_PATH` lets CMake find the SDK and dependencies installed under `~/.local`. Set `OPENAI_API_KEY` in your environment before running the example.
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="/path/to/sdk;/path/to/dependencies"
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER="$(command -v clang++)" \
+  -DCMAKE_CXX_FLAGS="-stdlib=libc++"
 cmake --build build
 ./build/list_models
 ```
@@ -168,7 +197,7 @@ int main() {
 }
 ```
 
-Install cpprequests, the SDK with modules enabled, and a dotenv installation that advertises its module through pkg-config. Put their pkg-config directories on `PKG_CONFIG_PATH` and set `OPENAI_API_KEY` in your environment. The following command selects Clang 23 and libc++.
+Install cpprequests, the SDK with modules enabled, and dotenv-cpp with its module enabled. Follow the [dotenv-cpp user-local installation guide](https://github.com/Fabio3rs/dotenv-cpp#user-local-installation-linux-no-root-required) to install it with the same toolchain. Put the dependencies' pkg-config directories on `PKG_CONFIG_PATH` and set `OPENAI_API_KEY` in your environment. The following command selects Clang 23 and libc++.
 
 ```sh
 cxx_execute --compiler /path/to/clang++ --cxxflag=-stdlib=libc++ examples/cxx_execute/models.cpp

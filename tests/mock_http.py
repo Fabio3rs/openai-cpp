@@ -63,6 +63,29 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(3)
             return
         try:
+            if self.path == "/v1/responses":
+                events = [{"type": "response.custom_tool_call_input.delta",
+                           "delta": "return 42", "item_id": "ct_1", "output_index": 0}]
+                if scenario == "completed":
+                    events.append({"type": "response.completed",
+                                   "response": {"status": "completed", "error": None}})
+                elif scenario == "failed":
+                    events.append({"type": "response.failed",
+                                   "response": {"error": {"message": "model failed"}}})
+                elif scenario == "incomplete":
+                    events.append({"type": "response.incomplete",
+                                   "response": {"error": None, "incomplete_details":
+                                                {"reason": "max_output_tokens"}}})
+                elif scenario == "error":
+                    events.append({"type": "error", "message": "stream failure"})
+                for event in events:
+                    self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                if scenario == "marker_only":
+                    self.wfile.write(b"data: [DONE]\n\n")
+                return
+            if scenario == "null_error":
+                self.wfile.write(b'data: {"value":7,"error":null}\n\ndata: [DONE]\n\n')
+                return
             for fragment in (b'data: {"value":', b'7}\r', b'\n\r\n'):
                 self.wfile.write(fragment)
                 self.wfile.flush()

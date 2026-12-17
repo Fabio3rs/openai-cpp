@@ -819,32 +819,71 @@ inline void OpenAI::stream(const std::string &suffix, const Json &json,
                            const ChatStreamCallbacks &cb) {
     auto body = json.dump();
     const auto url = requestUrl(suffix, body);
+    const bool responses = suffix.substr(0, suffix.find('?')) == "responses";
+    const char *missing_terminal = responses
+        ? "OpenAI stream ended before a terminal Responses event"
+        : "OpenAI stream ended before [DONE]";
 
     bool saw_done = false;
     bool saw_event = false;
     std::optional<StreamError> protocol_error;
+    const auto fail = [&](std::string message, const std::string &data) {
+        protocol_error.emplace();
+        protocol_error->message = std::move(message);
+        protocol_error->raw_body = data;
+        return ::StreamControl::Stop;
+    };
     auto on_sse = CurlRequestArgs::OnSse{[&](const ::SseEvent &event) {
         if (cb.stop_token.stop_requested() ||
             (cb.control && cb.control() == StreamControl::Stop)) {
             return ::StreamControl::Stop;
         }
         if (event.data == "[DONE]") {
+            if (responses) {
+                return fail(missing_terminal, event.data);
+            }
             saw_done = true;
             return ::StreamControl::Stop;
         }
         saw_event = true;
         auto chunk = Json::parse(event.data, nullptr, event.event != "error");
-        if (event.event == "error" || chunk.contains("error")) {
-            protocol_error.emplace();
-            if (chunk.contains("error")) {
-                protocol_error->message = providerErrorMessage(chunk.at("error"));
-            } else {
-                protocol_error->message = event.data;
+        const auto error = chunk.find("error");
+        if (error != chunk.end() && !error->is_null()) {
+            return fail(providerErrorMessage(*error), event.data);
+        }
+        auto type = event.event;
+        if (responses) {
+            const auto json_type = chunk.find("type");
+            if (json_type != chunk.end() && json_type->is_string()) {
+                type = json_type->get<std::string>();
             }
-            protocol_error->raw_body = event.data;
-            return ::StreamControl::Stop;
+        }
+        if (event.event == "error" || type == "error") {
+            return fail(responses && chunk.is_object()
+                            ? providerErrorMessage(chunk) : event.data,
+                        event.data);
+        }
+        if (responses && (type == "response.failed" || type == "response.incomplete")) {
+            std::string message = type;
+            const auto response = chunk.find("response");
+            if (response != chunk.end()) {
+                const auto detail = response->find(type == "response.failed"
+                                                       ? "error" : "incomplete_details");
+                if (detail != response->end() && !detail->is_null()) {
+                    const auto reason = detail->find("reason");
+                    message += ": " + (type == "response.incomplete" &&
+                                       reason != detail->end() && reason->is_string()
+                                           ? reason->get<std::string>()
+                                           : providerErrorMessage(*detail));
+                }
+            }
+            return fail(std::move(message), event.data);
         }
         if (cb.on_data && cb.on_data(chunk) == StreamControl::Stop) {
+            return ::StreamControl::Stop;
+        }
+        if (responses && type == "response.completed") {
+            saw_done = true;
             return ::StreamControl::Stop;
         }
         // Pause has historically been transient for OpenAI callbacks.
@@ -876,7 +915,7 @@ inline void OpenAI::stream(const std::string &suffix, const Json &json,
     if (!has_protocol_error) {
         failure.message = response.cancelled ? "Stream cancelled" :
             response.is_error ? response.error_message :
-                                "OpenAI stream ended before [DONE]";
+                                missing_terminal;
         failure.raw_body = std::move(response.text);
     }
     failure.http_code = response.http_code;

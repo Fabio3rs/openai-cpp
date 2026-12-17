@@ -62,6 +62,8 @@ int main(int argc, char **argv) try {
     };
     stream("ok");
     check(events == 1 && done && !failure, "normal SSE completion");
+    stream("null_error");
+    check(events == 1 && done && !failure, "null error field is data");
     stream("eof");
     check(events == 1 && !done && failure && !failure->cancelled, "premature EOF");
     stream("partial");
@@ -130,6 +132,44 @@ int main(int argc, char **argv) try {
     sdk.setBaseUrl("http://" + address);
     stream("ok");
     check(events == 1 && done && !failure, "reuse after failure");
+
+    std::vector<std::string> types;
+    cb.on_data = [&](const openai::Json &event) {
+        check(!done, "Responses data arrives before completion");
+        types.push_back(event.at("type").get<std::string>());
+        return openai::StreamControl::Continue;
+    };
+    const auto stream_responses = [&](const std::string &scenario) {
+        types.clear();
+        done = false;
+        failure.reset();
+        sdk.stream("responses", {{"model", scenario}, {"stream", true}}, cb);
+    };
+    stream_responses("completed");
+    check(done && !failure && types == std::vector<std::string>{
+              "response.custom_tool_call_input.delta", "response.completed"},
+          "Responses completion without [DONE]");
+    for (const auto &[scenario, message] : {
+             std::pair{"failed", "response.failed: model failed"},
+             std::pair{"incomplete", "response.incomplete: max_output_tokens"},
+             std::pair{"error", "stream failure"},
+             std::pair{"eof", "OpenAI stream ended before a terminal Responses event"},
+             std::pair{"marker_only", "OpenAI stream ended before a terminal Responses event"}}) {
+        stream_responses(scenario);
+        check(!done && failure && failure->message == message && failure->partial &&
+                  !failure->cancelled && failure->http_code == 200 && types.size() == 1,
+              "Responses failure or missing terminal event");
+        if (std::string_view{scenario} == "failed" || std::string_view{scenario} == "incomplete") {
+            check(openai::Json::parse(failure->raw_body).at("response").is_object(),
+                  "Responses terminal error preserves payload");
+        }
+    }
+    cb.on_data = [](const openai::Json &event) {
+        return event.at("type") == "response.completed"
+            ? openai::StreamControl::Stop : openai::StreamControl::Continue;
+    };
+    stream_responses("completed");
+    check(!done && failure && failure->cancelled, "Responses completion callback cancellation");
     return 0;
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
